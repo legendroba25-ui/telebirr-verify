@@ -6,8 +6,8 @@ from app.receipt_client import fetch_receipt, ReceiptError
 from app.parser import parse as parse_receipt, InvalidReceipt
 from app.cbe_receipt_client import fetch_cbe_receipt, CBEError
 from app.cbe_parser import parse_cbe, InvalidCBEReceipt
-from app.matcher import strict_match
-from app.amounts import make_unique_amount
+from app.matcher import strict_match, names_match
+from app.amounts import make_unique_amount, to_cents
 
 
 # ---------- order creation ----------
@@ -294,91 +294,213 @@ def get_user_state_payload(user_id: int):
     except Exception:
         return None
 
-# ---------- Standalone API Verification (No order required) ----------
 
-import hashlib
+# ---------- Standalone API verification (multi-tenant) ----------
+#
+# The caller is a business that registered the exact name money is credited to
+# and the last 4 digits of that Telebirr account. A receipt verifies when the
+# status is a settled one, the credited name is the same set of words, the
+# credited phone tail matches, and (optionally) the amount matches. Successful
+# verifications are recorded as claims so the same receipt cannot settle two
+# different orders inside the same tenant.
 
-async def verify_standalone(reference: str, integrator: dict, expected_amount: float | None = None) -> dict:
-    reference = reference.upper().strip()
-    
-    # 1. Fetch and Parse
+import base64 as _b64
+import json as _json
+import re as _re
+import sqlite3 as _sqlite3
+
+REFERENCE_RE = _re.compile(r"^[A-Z0-9]{6,20}$")
+ORDER_REF_RE = _re.compile(r"^[A-Za-z0-9_.:\-]{1,64}$")
+STATUS_OK = {"success", "successful", "completed", "complete", "paid", "approved"}
+
+
+def _now() -> str:
+    return datetime.utcnow().isoformat()
+
+
+def _receipt_summary(receipt: dict) -> dict:
+    cents = receipt.get("amount_cents")
+    return {
+        "amount": cents / 100 if cents is not None else None,
+        "amount_cents": cents,
+        "currency": "ETB",
+        "receiver_name": receipt.get("receiver_name"),
+        "receiver_phone_tail": receipt.get("receiver_phone_tail"),
+        "paid_at": receipt.get("paid_at"),
+    }
+
+
+def _fail(reason: str, status: str = "rejected", **extra) -> dict:
+    body = {"ok": False, "status": status, "reason": reason}
+    body.update(extra)
+    return body
+
+
+def _record_attempt(integrator: dict | None, reference: str, outcome: str,
+                    reason: str | None = None, ip: str | None = None) -> None:
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO verify_attempts "
+            "(integrator_id, api_key_id, reference, outcome, reason, ip, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (integrator.get("id") if integrator else None,
+             integrator.get("api_key_id") if integrator else None,
+             reference, outcome, reason, ip, _now()),
+        )
+
+
+def attempts_last_hour(integrator_id: int) -> int:
+    window_start = (datetime.utcnow() - timedelta(hours=1)).isoformat()
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c FROM verify_attempts "
+            "WHERE integrator_id = ? AND created_at >= ?",
+            (integrator_id, window_start),
+        ).fetchone()
+    return int(row["c"]) if row else 0
+
+
+async def _load_receipt(reference: str) -> tuple[dict, str, str]:
+    """Fetch and parse a receipt, reusing a recent copy when we have one.
+
+    Returns (receipt, html, sha256). Raises ReceiptError / InvalidReceipt.
+    """
+    with db() as conn:
+        row = conn.execute(
+            "SELECT payload_b64, receipt_hash, fetched_at FROM receipt_cache "
+            "WHERE reference = ?",
+            (reference,),
+        ).fetchone()
+
+    if row is not None:
+        try:
+            age = (datetime.utcnow() - datetime.fromisoformat(row["fetched_at"])).total_seconds()
+        except (TypeError, ValueError):
+            age = None
+        if age is not None and 0 <= age <= settings.receipt_cache_seconds:
+            cached_html = _b64.b64decode(row["payload_b64"]).decode("utf-8", "ignore")
+            try:
+                return parse_receipt(cached_html), cached_html, row["receipt_hash"]
+            except InvalidReceipt:
+                pass  # stale or poisoned entry, refetch below
+
+    html, digest = await fetch_receipt(reference)
+    receipt = parse_receipt(html)
+    payload = _b64.b64encode(html.encode("utf-8", "ignore")).decode("ascii")
+    with db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO receipt_cache "
+            "(reference, payload_b64, receipt_hash, fetched_at) VALUES (?, ?, ?, ?)",
+            (reference, payload, digest, _now()),
+        )
+    return receipt, html, digest
+
+
+async def verify_standalone(reference: str, integrator: dict,
+                            expected_amount=None, order_ref: str | None = None,
+                            ip: str | None = None) -> dict:
+    reference = (reference or "").strip().upper()
+
+    if not REFERENCE_RE.match(reference):
+        _record_attempt(integrator, reference, "rejected", "invalid_reference_format", ip)
+        return _fail("invalid_reference_format")
+
+    if attempts_last_hour(integrator["id"]) >= settings.api_rate_limit_per_hour:
+        return _fail("rate_limited", "error",
+                     retry_after_seconds=3600,
+                     limit=settings.api_rate_limit_per_hour)
+
+    expected_cents = None
+    if expected_amount is not None and expected_amount != "":
+        expected_cents = to_cents(expected_amount)
+        if expected_cents is None:
+            return _fail("invalid_expected_amount")
+
+    if order_ref is not None:
+        order_ref = str(order_ref).strip()
+        if not ORDER_REF_RE.match(order_ref):
+            return _fail("invalid_order_ref")
+
+    # --- fetch + parse ---
     try:
-        html, html_hash = await fetch_receipt(reference)
+        receipt, html, digest = await _load_receipt(reference)
     except ReceiptError as e:
-        return {"ok": False, "reason": e.detail}
-        
-    try:
-        receipt = parse_receipt(html)
-    except InvalidReceipt as e:
-        return {"ok": False, "reason": f"invalid_reference: {e}"}
+        _record_attempt(integrator, reference, "error", e.detail, ip)
+        return _fail(e.detail, "error", retryable=True)
+    except InvalidReceipt:
+        _record_attempt(integrator, reference, "rejected", "invalid_reference", ip)
+        return _fail("invalid_reference", "rejected", detail="receipt_page_was_not_a_receipt")
 
-    # 2. Check Status
+    receipt_info = _receipt_summary(receipt)
+    tid = (receipt.get("transaction_id") or "").strip().upper()
+
+    # --- checks, fail closed ---
+    reject = None
     status = (receipt.get("status") or "").strip().lower()
-    if status not in {"success", "successful", "completed", "complete", "paid", "approved"}:
-        return {"ok": False, "reason": f"receipt_status={receipt.get('status')}"}
+    if status not in STATUS_OK:
+        reject = _fail("receipt_status_not_settled", detail={"status": receipt.get("status")})
+    elif not tid:
+        reject = _fail("no_transaction_id")
+    elif tid != reference:
+        # The page we got back is a different receipt than the one we asked for.
+        reject = _fail("reference_mismatch", detail={"requested": reference, "receipt": tid})
+    elif not names_match(receipt.get("receiver_name"), integrator["telebirr_name"]):
+        reject = _fail("receiver_name_mismatch", receipt=receipt_info)
+    elif receipt.get("receiver_phone_tail") != integrator["phone_suffix"]:
+        reject = _fail("receiver_phone_suffix_mismatch", receipt=receipt_info)
+    elif expected_cents is not None and receipt.get("amount_cents") != expected_cents:
+        reject = _fail("amount_mismatch",
+                       expected_cents=expected_cents,
+                       receipt=receipt_info)
 
-    # 3. Check Name
-    got_name = " ".join((receipt.get("receiver_name") or "").upper().split())
-    want_name = " ".join((integrator["telebirr_name"] or "").upper().split())
-    if not got_name or (got_name != want_name and want_name not in got_name and got_name not in want_name):
-        return {
-            "ok": False, 
-            "reason": "receiver_mismatch",
-            "receipt": {"name": got_name, "amount": receipt.get("amount")}
-        }
+    if reject is not None:
+        _record_attempt(integrator, reference, "rejected", reject["reason"], ip)
+        return reject
 
-    # 4. Check Phone Suffix
-    got_tail = receipt.get("receiver_phone_tail")
-    want_tail = integrator["phone_suffix"]
-    if want_tail and got_tail and got_tail != want_tail:
-        return {
-            "ok": False, 
-            "reason": "phone_suffix_mismatch",
-            "receipt": {"tail": got_tail, "amount": receipt.get("amount")}
-        }
+    # A claim without an order reference is keyed by the transaction itself, so
+    # a plain lookup stays idempotent while an order-bound call is protected.
+    claim_ref = order_ref or f"txn:{tid}"
+    now = _now()
+    amount_cents = receipt["amount_cents"]
 
-    # 5. Check Expected Amount (Optional)
-    if expected_amount is not None and abs(receipt["amount"] - float(expected_amount)) > 1e-9:
-        return {
-            "ok": False, 
-            "reason": "amount_mismatch",
-            "receipt": {"amount": receipt["amount"]}
-        }
-
-    # 6. Save to Database (Replay Protection)
-    tid = receipt["transaction_id"]
-    now = datetime.utcnow().isoformat()
-    
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        dup = conn.execute("SELECT status FROM payments WHERE transaction_id = ?", (tid,)).fetchone()
-        if dup and dup["status"] == "verified":
-            conn.execute("COMMIT")
-            return {
-                "ok": True, 
-                "transaction_id": tid, 
-                "note": "already_verified",
-                "amount": receipt["amount"], 
-                "receiver_name": receipt.get("receiver_name"),
-                "receiver_phone_tail": got_tail
-            }
+        existing = conn.execute(
+            "SELECT order_ref FROM verifications "
+            "WHERE integrator_id = ? AND transaction_id = ?",
+            (integrator["id"], tid),
+        ).fetchone()
 
-        conn.execute("""
-            INSERT INTO payments (transaction_id, reference, amount, receiver_name,
-                payer_phone, paid_at_receipt, raw_receipt_hash, raw_receipt,
-                status, received_at, method)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'verified', ?, 'telebirr')
-            ON CONFLICT(transaction_id) DO NOTHING
-        """, (tid, reference, receipt["amount"], receipt.get("receiver_name"),
-              receipt.get("payer_phone"), receipt.get("paid_at"),
-              html_hash, html[:20000], now))
+        if existing is not None:
+            conn.execute("COMMIT")
+            if existing["order_ref"] == claim_ref:
+                _record_attempt(integrator, reference, "verified", "idempotent_retry", ip)
+                return {"ok": True, "status": "verified", "idempotent": True,
+                        "transaction_id": tid, "order_ref": claim_ref,
+                        **receipt_info, "receipt_hash": digest}
+            _record_attempt(integrator, reference, "replay", "duplicate_transaction", ip)
+            return _fail("duplicate_transaction",
+                         first_order_ref=existing["order_ref"],
+                         transaction_id=tid)
+
+        try:
+            conn.execute(
+                "INSERT INTO verifications "
+                "(integrator_id, transaction_id, order_ref, amount_cents, receiver_name, "
+                " receiver_phone_tail, paid_at, receipt_hash, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (integrator["id"], tid, claim_ref, amount_cents,
+                 receipt.get("receiver_name"), receipt.get("receiver_phone_tail"),
+                 receipt.get("paid_at"), digest, now),
+            )
+        except _sqlite3.IntegrityError:
+            # Lost a race against a concurrent identical call.
+            conn.execute("ROLLBACK")
+            _record_attempt(integrator, reference, "replay", "duplicate_transaction", ip)
+            return _fail("duplicate_transaction", transaction_id=tid)
         conn.execute("COMMIT")
 
-    return {
-        "ok": True, 
-        "transaction_id": tid, 
-        "amount": receipt["amount"],
-        "receiver_name": receipt.get("receiver_name"),
-        "receiver_phone_tail": got_tail, 
-        "paid_at": receipt.get("paid_at")
-    }
+    _record_attempt(integrator, reference, "verified", "ok", ip)
+    return {"ok": True, "status": "verified", "idempotent": False,
+            "transaction_id": tid, "order_ref": claim_ref,
+            **receipt_info, "receipt_hash": digest}

@@ -1,6 +1,10 @@
 import sqlite3
 from contextlib import contextmanager
+from pathlib import Path
+
 from app.config import settings
+
+MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 
 @contextmanager
 def db():
@@ -14,7 +18,11 @@ def db():
         conn.close()
 
 def init_db():
-    with open("migrations/001_init.sql") as f:
-        sql = f.read()
+    """Apply every migrations/*.sql in filename order. All of them are written
+    to be safe to re-run, so this doubles as the upgrade path."""
+    files = sorted(MIGRATIONS_DIR.glob("*.sql"))
+    if not files:
+        raise RuntimeError(f"no migrations found in {MIGRATIONS_DIR}")
     with db() as conn:
-        conn.executescript(sql)
+        for path in files:
+            conn.executescript(path.read_text())

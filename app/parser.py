@@ -1,11 +1,15 @@
 import re
 from bs4 import BeautifulSoup
 
+from app.amounts import to_cents
+
 STUB_MARKERS = [
     "this request is not correct",
     "request is not correct",
     "invalid reference",
 ]
+
+AMOUNT = r"([\d,]+(?:\.\d{2})?)"
 
 class InvalidReceipt(Exception):
     pass
@@ -13,6 +17,14 @@ class InvalidReceipt(Exception):
 def _is_stub(text: str) -> bool:
     low = text.lower()
     return any(m in low for m in STUB_MARKERS)
+
+def _set_amount(out: dict, raw: str | None) -> None:
+    """Store cents as the source of truth and the float only for display."""
+    cents = to_cents(raw) if raw is not None else None
+    if cents is None:
+        return
+    out["amount_cents"] = cents
+    out["amount"] = cents / 100
 
 def parse(html: str) -> dict:
     soup = BeautifulSoup(html, "html.parser")
@@ -37,7 +49,7 @@ def parse(html: str) -> dict:
     if m:
         out["transaction_id"] = m.group(1).upper()
         out["paid_at"] = m.group(2).replace("/", "-")
-        out["amount"] = float(m.group(3).replace(",", ""))
+        _set_amount(out, m.group(3))
 
     # ---- Fallbacks for individual fields ----
     if "transaction_id" not in out:
@@ -50,16 +62,16 @@ def parse(html: str) -> dict:
         if m:
             out["paid_at"] = m.group(1).replace("/", "-")
 
-    if "amount" not in out:
-        m = re.search(r"Settled\s+Amount[^\d]*([\d,]+(?:\.\d{2})?)\s*Birr", text, re.I)
+    if "amount_cents" not in out:
+        m = re.search(rf"Settled\s+Amount[^\d]*{AMOUNT}\s*Birr", text, re.I)
         if m:
-            out["amount"] = float(m.group(1).replace(",", ""))
-    if "amount" not in out:
+            _set_amount(out, m.group(1))
+    if "amount_cents" not in out:
         # Grab the FIRST amount that appears before "Service fee"
         head = text.split("Service fee", 1)[0]
-        m = re.search(r"([\d,]+(?:\.\d{2})?)\s*Birr", head)
+        m = re.search(rf"{AMOUNT}\s*Birr", head)
         if m:
-            out["amount"] = float(m.group(1).replace(",", ""))
+            _set_amount(out, m.group(1))
 
     # ---- Status ----
     m = re.search(r"transaction\s+status\s+([A-Za-z]+)", text, re.I)
@@ -90,6 +102,8 @@ def parse(html: str) -> dict:
         out["receiver_name"] = name
 
     # ---- Receiver phone tail ----
+    # Both the payer and the receiver tail appear in the page, so the label
+    # scope is what keeps us on the receiver's number.
     racc = find_label_value(["Credited party account", "የገንዘብ ተቀባይ ቴሌብር ቁ"])
     if racc:
         m = re.search(r"(\d{3,4})\*+(\d{3,4})", racc)
