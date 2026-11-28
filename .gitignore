@@ -14,3 +14,4 @@ venv/
 proxy_secret.php
 *.log
 .DS_Store
+marketplace.db

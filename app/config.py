@@ -24,7 +24,7 @@ class Settings:
         # The Plesk bridge that can reach Ethio Telecom from inside Ethiopia.
         self.telebirr_proxy_url = _get(
             "TELEBIRR_PROXY_URL",
-            "https://nexocodes.pro.et/fetch.php",
+            "https://robel.bond/fetch.php",
         )
         # Shared secret with proxy_secret.php on the Plesk host. When set, every
         # bridge response must carry a valid HMAC or it is rejected.
@@ -40,8 +40,8 @@ class Settings:
         self.bot_token = _get("BOT_TOKEN", required=False)
         self.admin_ids = _get("ADMIN_IDS", required=False)
 
-        self.cbe_merchant_account = _get("CBE_MERCHANT_ACCOUNT", "1000236490746")
-        self.cbe_merchant_name = _get("CBE_MERCHANT_NAME", "BINIYAM TADESE WORKU")
+        self.cbe_merchant_account = _get("CBE_MERCHANT_ACCOUNT", "")
+        self.cbe_merchant_name = _get("CBE_MERCHANT_NAME", "")
 
         self.gateway_secret = _get("GATEWAY_SECRET", required=False)
 

@@ -1,0 +1,6 @@
+# Caddy gets and renews the HTTPS certificate for the API domain by itself.
+{$API_DOMAIN} {
+	encode gzip
+	reverse_proxy verify:8000
+	header -Server
+}
